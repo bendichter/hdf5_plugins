@@ -323,21 +323,49 @@ byteswap_inplace(void *data, size_t n, size_t elsize)
 /* Treat src as `outer` slabs of rows x cols elements and write each slab
  * transposed (cols x rows) to dst. Moving chunk dimension k to the end is
  * this with outer = product of dims before k, rows = dims[k] and cols =
- * product of dims after k; the inverse swaps rows and cols. */
-#define PCODEC_TILE 32
+ * product of dims after k; the inverse swaps rows and cols.
+ *
+ * When the destination row stride (rows * sizeof(T)) is a multiple of 2 KiB,
+ * direct strided writes collide on the same L1D cache sets and can drop
+ * 5-8x on power-of-2 shapes such as (4096, 64). Stage those shapes through
+ * a padded 16x17 stack tile (~2.1 KiB max) and write contiguous bursts,
+ * while keeping non-aliasing shapes on the direct path to avoid doubling L1
+ * traffic (e.g. (32, 190, 228) float64 with axis=1). */
+#define PCODEC_TILE        32
+#define PCODEC_ALIAS_TILE  16
+#define PCODEC_ALIAS_BYTES 2048
 #define PCODEC_TRANSPOSE_T(T)                                                                                \
     do {                                                                                                     \
         const T *s = (const T *)src;                                                                         \
         T       *d = (T *)dst;                                                                               \
-        for (o = 0; o < outer; o++, s += rows * cols, d += rows * cols)                                      \
-            for (r0 = 0; r0 < rows; r0 += PCODEC_TILE)                                                       \
-                for (c0 = 0; c0 < cols; c0 += PCODEC_TILE) {                                                 \
-                    size_t r1 = r0 + PCODEC_TILE < rows ? r0 + PCODEC_TILE : rows;                           \
-                    size_t c1 = c0 + PCODEC_TILE < cols ? c0 + PCODEC_TILE : cols;                           \
-                    for (r = r0; r < r1; r++)                                                                \
-                        for (c = c0; c < c1; c++)                                                            \
-                            d[c * rows + r] = s[r * cols + c];                                               \
+        if (cols >= 8 && (rows & ((PCODEC_ALIAS_BYTES / sizeof(T)) - 1)) == 0) {                             \
+            T tile[PCODEC_ALIAS_TILE][PCODEC_ALIAS_TILE + 1];                                                \
+            for (o = 0; o < outer; o++, s += rows * cols, d += rows * cols)                                  \
+                for (c0 = 0; c0 < cols; c0 += PCODEC_ALIAS_TILE) {                                           \
+                    size_t nc = c0 + PCODEC_ALIAS_TILE <= cols ? PCODEC_ALIAS_TILE : cols - c0;              \
+                    for (r0 = 0; r0 < rows; r0 += PCODEC_ALIAS_TILE) {                                       \
+                        size_t nr = r0 + PCODEC_ALIAS_TILE <= rows ? PCODEC_ALIAS_TILE : rows - r0;          \
+                        for (r = 0; r < nr; r++) {                                                           \
+                            const T *sr = s + (r0 + r) * cols + c0;                                          \
+                            for (c = 0; c < nc; c++)                                                         \
+                                tile[c][r] = sr[c];                                                          \
+                        }                                                                                    \
+                        for (c = 0; c < nc; c++)                                                             \
+                            memcpy(d + (c0 + c) * rows + r0, tile[c], nr * sizeof(T));                       \
+                    }                                                                                        \
                 }                                                                                            \
+        }                                                                                                    \
+        else {                                                                                               \
+            for (o = 0; o < outer; o++, s += rows * cols, d += rows * cols)                                  \
+                for (r0 = 0; r0 < rows; r0 += PCODEC_TILE)                                                   \
+                    for (c0 = 0; c0 < cols; c0 += PCODEC_TILE) {                                             \
+                        size_t r1 = r0 + PCODEC_TILE < rows ? r0 + PCODEC_TILE : rows;                       \
+                        size_t c1 = c0 + PCODEC_TILE < cols ? c0 + PCODEC_TILE : cols;                       \
+                        for (r = r0; r < r1; r++)                                                            \
+                            for (c = c0; c < c1; c++)                                                        \
+                                d[c * rows + r] = s[r * cols + c];                                           \
+                    }                                                                                        \
+        }                                                                                                    \
     } while (0)
 
 static void
